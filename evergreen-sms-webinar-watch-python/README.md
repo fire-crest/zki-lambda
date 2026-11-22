@@ -15,6 +15,10 @@ The watch page's buy button is a link to this function too
 ([The buy button](#the-buy-button) below): it swaps the token for the email,
 starts the Countdown Hero cart timer and sends the browser on to checkout.
 
+The thank-you page's "Start watching now" button gets its link from this
+function too ([The thank-you page's watch link](#the-thank-you-pages-watch-link)
+below), once the new registrant's watch timer has started.
+
 When the watch window runs out, the watch timer's expired redirect comes here
 as well ([When the watch window ends](#when-the-watch-window-ends) below): anyone
 whose cart is still open goes back to the replay, everyone else to the expired page.
@@ -28,6 +32,7 @@ flowchart TD
     Page["Watch page<br/>(allowed website)"] -->|"1. POST /milestone<br/>token + milestone"| Fn
     Views["Registration and<br/>sales pages"] -->|"POST /page-view<br/>log only"| Fn
     Page -->|"on load:<br/>POST /watch-view"| Fn
+    Thanks["Thank-you page"] -->|"every few seconds:<br/>POST /watch-link"| Fn
     Page -->|"buy button:<br/>GET /buy?indiv_token="| Fn
     Fn -->|"POST the email:<br/>starts the cart timer"| CH["Countdown Hero"]
     Fn -->|"302 to checkout"| Checkout["Kajabi checkout"]
@@ -139,6 +144,58 @@ the page can still be edited. Never calls Kit.
 Someone who shares the **whole** address (with their own `cdt` and token) still
 shares their viewing until their own deadline, and the viewing is logged as
 theirs. Only a login could stop that; accepted 19 Nov.
+
+## The thank-you page's watch link
+
+The thank-you page's "Start watching now" button opens the watch page straight
+away, without waiting for the confirmation email. The page only knows the email
+just registered (the registration page block keeps it in that browser tab), and
+the personal link only works once the watch timer has started, usually a minute
+or two after registering. So the thank-you page block asks every few seconds:
+
+```json
+POST /watch-link
+{ "email": "<the email just registered>" }
+```
+
+and gets `{"ready": false}` until **all** of these are true:
+
+1. Kit has an active subscriber with that email.
+2. They have a `registered` row from the **last 15 minutes**, and the
+   registration function has recorded `new_run` on it.
+3. **New run:** `expires-field` holds a deadline at least 95 hours after that
+   registration, so it's this run's watch timer, not one left from an earlier run.
+   **Re-registered during a run:** their timer is already running, so this check is skipped.
+4. Their `indiv_token` field checks out as theirs.
+
+Then the reply is `{"ready": true, "link": "…"}`: `watch-link` with their email
+and `indiv_token`, the same link as in their confirmation email, and a
+`watch_link_given` row is logged under the subscriber (source `thank_you_page`).
+
+| Situation | Reply | Logged | Admin emailed |
+|---|---|---|---|
+| ready | `200`, `ready` true with the link | `watch_link_given` | no |
+| unknown email, no registration in the last 15 minutes, timer not started yet, Kit or the event log didn't answer | `200`, `ready` false (all the same) | — | no |
+| ready apart from a missing or broken `indiv_token` or email in Kit | `200`, `ready` false | — | **yes** |
+| not an email | `400` (the page stops asking) | — | no |
+| call from another website | `403` | — | no |
+| settings can't be loaded | `503` | — | yes |
+
+**Same reply whatever the reason**, so the page can't be used to find out
+whether an email is on the list. The 15-minute limit means only someone who has
+just registered gets a link this way. **Accepted 21 Nov:** someone who registers
+*another person's* email gets that person's link straight away instead of it
+only reaching their inbox (the harm is small: watching as them, or starting
+their cart early).
+
+Countdown Hero writes the deadline in UK time without saying so. Check 3 reads
+it as UTC, which is the same in winter and an hour later in summer, so a new
+run's deadline (about 96 hours on) always passes and an earlier run's
+(at most an hour or so after the registration) never does.
+
+The email is never logged or stored. The subscriber ID found for it is kept in
+the function's memory while it stays warm, so the page's repeat asks cost one
+Kit call each, not two.
 
 ## The buy button
 
@@ -350,6 +407,8 @@ in **Systems Manager → Parameter Store**, each with **Tier: Standard** and
 | `/zki/evergreen-watch/expired-url` | The "this has expired" page |
 | `/zki/evergreen-watch/watch-expired-error-url` | The replay "try again" page, for when Kit can't answer. Must start with https and have no `#` |
 | `/zki/evergreen-watch/bad-link-url` | Where a watch page with a missing or invalid token sends the visitor: the registration page. Must start with https |
+| `/zki/evergreen-watch/watch-link` | The **watch** Countdown Hero's **page link** for watch page A, with `{email}` typed where the email goes, e.g. `https://…/{email}`. The same link as in the confirmation email, up to and including the last `/`, then `{email}`. Must start with https, contain `{email}` exactly once, have no `#`, and not be the same as `cart-watch-link` |
+| `/zki/evergreen-watch/expires-field` | **Key** of the Kit custom field Countdown Hero writes the deadline into (letters, digits and `_` only; not the field's ID number) |
 
 `buy-link` is no longer used: delete it once this version is live.
 
@@ -358,7 +417,9 @@ page address. A custom field's key is shown in Kit's custom field settings.
 
 The function also uses the existing `/zki/kit-api-key` and `/zki/token-secret`.
 If any of these is missing, or a tag ID isn't a number, the function refuses to
-run and emails you the reason.
+run and emails you the reason. Every call fails until it's fixed, so that email
+comes **at most once every 10 minutes** from each running copy of the function,
+not once per call (the full detail is in CloudWatch for every call).
 
 To change a tag later, edit the parameter. The function reads its settings
 once and keeps them, so then make any small change to the function (e.g.

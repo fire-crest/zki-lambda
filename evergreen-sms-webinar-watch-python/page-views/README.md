@@ -10,6 +10,7 @@ two make the "try again" pages' buttons work.
 | `registration-page.js` | the registration page | 1. logs `registration_page_view`, with any UTMs in the address<br>2. puts the UTMs into the Kit form as hidden fields, so the registration function can copy them onto the `registered` row (`direct` for any not in the address)<br>3. when the form is sent, keeps the email address in that browser tab for the thank-you page |
 | `sales-page.js` | the sales page | logs `sales_page_visit`: under the subscriber when the address has `?indiv_token=`, anonymously when it doesn't |
 | `replay-try-again-page.js` | the replay "try again" page (`watch-expired-error-url`) | points every button or link whose address ends in `#watch-again` at the watch function's `/watch-expired`, with the page's `indiv_token`. Logs nothing |
+| `thank-you-page.js` | the thank-you page | greys out every button or link whose address ends in `#start-watching`, asks the watch function's `/watch-link` every few seconds for this registrant's personal watch link, and puts it on the button once their watch timer has started. Gives up after 3 minutes, or at once if the email wasn't kept, and says the link is in their inbox. Logs nothing itself |
 | `buy-try-again-page.js` | the buy "try again" page (`buy-fallback-url`) | points every button or link whose address ends in `#buy-again` at the watch function's `/buy`, with the page's `indiv_token`; with no token, at the registration page. Logs nothing |
 
 The page view calls go to the watch function's `POST /page-view` and only
@@ -35,6 +36,8 @@ and the block silently never runs. The tests check these files never contain one
 | `WATCH_EXPIRED_URL` | replay try again | the watch function's Function URL followed by `watch-expired` |
 | `BUY_URL` | buy try again | the watch function's Function URL followed by `buy` |
 | `NO_TOKEN_URL` | buy try again | the registration page's address |
+| `WATCH_LINK_URL` | thank-you | the watch function's Function URL followed by `watch-link` |
+| `WAITING_TEXT`, `GAVE_UP_TEXT` | thank-you | what the button says while waiting, and if the link can't be got there (it's in their email either way) |
 | `KIT_FIELDS` | registration | the **keys** of the four Kit custom fields holding the UTM source, medium, campaign and content: the key text, **not** the field's ID number, which Kit silently ignores. The same four keys, in the same order, as `/zki/evergreen-registration/utm-fields` in Parameter Store |
 
 ## The registration page
@@ -83,6 +86,30 @@ one click asks Kit again. With no token in the address, the button goes to
 To test it: open the page with `?indiv_token=TOKEN` (the test subscriber's
 token) and click the button. You should end up where the watch function would
 send them: the replay copy if their cart is open, otherwise the expired page.
+
+## The thank-you page
+
+Add an ordinary Kajabi button with the words you want once it's ready (e.g.
+"Start watching now"), and set its link to `#start-watching`. Paste
+`thank-you-page.js` into the page's Custom Javascript with `WATCH_LINK_URL`
+filled in.
+
+On the live page the button starts greyed out, showing `WAITING_TEXT`. When the
+watch function says the link is ready (usually within a minute or two), the
+button gets the personal watch link, its own words back, and opens in the same
+tab. After 3 minutes without a link, or straight away if the email wasn't kept
+(the thank-you page opened in a different tab, or browser storage blocked) or
+the function replies `503` (its settings are broken), it shows `GAVE_UP_TEXT`
+and stays greyed out.
+
+When the link is ready the block swaps in a fresh copy of the button (same
+look, same classes). Kajabi attaches its own click handler to `#` links as the
+page loads, and that handler would otherwise go on cancelling the click after
+the link has changed (found 21 Nov). In Kajabi's page editor the button is
+left alone so you can edit it.
+
+It relies on the registration page block keeping the email, so **Kit's form
+must redirect to the thank-you page in the same tab**.
 
 ## The buy "try again" page
 

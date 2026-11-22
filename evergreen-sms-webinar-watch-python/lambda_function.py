@@ -88,6 +88,40 @@ with token_status "missing" or "invalid", emails admin, and replies 403 with
 {"redirect": <bad-link-url>}; the page then sends the browser there. Never
 calls Kit.
 
+The thank-you page asks for the new registrant's personal watch link, so its
+"Start watching now" button can open the watch page straight away:
+
+    POST /watch-link
+    {"email": "<the email just registered>"}
+
+The thank-you page only knows the email (the registration page keeps it in that
+browser tab), and the link only works once the watch timer has started, a minute
+or two after registering. So the page asks every few seconds, and this replies
+{"ready": false} until all of these are true:
+
+  1. Kit has an active subscriber with that email
+  2. they have a 'registered' row in the event log from the last
+     WATCH_LINK_MINUTES minutes, and evergreen-sms-webinar-registration has
+     decided whether it started a new run (new_run is on the row)
+  3. for a new run: <expires-field> holds a deadline at least
+     NEW_RUN_MIN_HOURS hours after that registration, i.e. the watch timer for
+     this run has started. (Someone re-registering during a run already has a
+     running timer, so they're ready straight away.)
+  4. their indiv_token field checks out as theirs
+
+Then it replies {"ready": true, "link": ...}: <watch-link> with their email and
+indiv_token, exactly like the link in their confirmation email, and logs
+watch_link_given under the subscriber (source "thank_you_page").
+
+The reply is the same {"ready": false} whether the email is unknown, Kit didn't
+answer, or the timer just hasn't started yet, so the page can't be used to find
+out who is on the list. The time limit in (2) means only someone who has just
+registered gets a link this way. Countdown Hero writes the deadline in UK time
+without saying so; (3) reads it as UTC, which is the same or an hour later, so
+the check is safe all year round. The email is never logged or stored; the
+subscriber ID found for it is kept in memory while the function stays warm, to
+save Kit calls while the page asks again.
+
 When the watch page's own Countdown Hero timer runs out, Countdown Hero sends
 the browser to its expired page, which is set to:
 
@@ -146,7 +180,9 @@ CORS is set on the Function URL itself, for the same website as allowed-origin.
 This function also refuses any browser call whose Origin header is another site.
 
 Nothing specific to one business is in this code. All of it is in Parameter Store,
-and the function refuses to run if any of these is missing:
+and the function refuses to run if any of these is missing. Then every page call
+replies 503, and admin is emailed at most once every 10 minutes (from each
+running copy of the function), not once per call:
 
   Shared, SecureString, under PARAM_PREFIX (default /zki/):
     kit-api-key                 Kit v4 API key
@@ -177,6 +213,10 @@ and the function refuses to run if any of these is missing:
                                 whose button sends them back to try again
     bad-link-url                where a watch page with a missing or invalid token sends
                                 people, e.g. the registration page
+    watch-link                  the watch Countdown Hero's page link for the first copy of
+                                the watch page, with {email} where the email goes
+    expires-field               Kit custom field key that Countdown Hero writes the
+                                deadline into ("yyyy-mm-dd HH:MM")
 
 Lambda environment variables (all optional except FAILURE_TOPIC_ARN):
   FAILURE_TOPIC_ARN     SNS topic for failure emails
@@ -192,9 +232,10 @@ import json
 import logging
 import os
 import secrets
+import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote, urlencode
 
 import boto3
@@ -226,6 +267,13 @@ JOB_NAME = "kit_actions"
 FAIL_EMAIL_SUBJECT = "Evergreen watch: failure"
 MAX_BODY_BYTES = 2000
 
+WATCH_LINK_MINUTES = 15   # how recent a registration must be to get a link on the thank-you page
+NEW_RUN_MIN_HOURS = 95    # a new run's watch deadline is about 96 hours after registering
+DEADLINE_FORMAT = "%Y-%m-%d %H:%M"   # how Countdown Hero writes the deadline into Kit
+EVENT_AT_FORMAT = "%Y-%m-%dT%H:%M:%S"
+MAX_CACHED_SUBSCRIBERS = 1000
+SETTINGS_ALERT_EVERY_SECONDS = 600   # at most one "could not load settings" email per 10 minutes
+
 MILESTONES = ("started", "progress", "reached_pitch", "cta_click")
 
 # page -> (event logged, source on the row; also the subscriber_id of anonymous rows)
@@ -238,6 +286,8 @@ MAX_UTM_LENGTH = 100
 
 _clients = {}
 _settings = None
+_last_settings_alert = None   # when this copy of the function last emailed about its settings
+_subscriber_ids = {}   # lower-case email -> Kit subscriber ID, for the thank-you page's repeat asks
 
 
 class RetryableError(Exception):
@@ -275,13 +325,13 @@ def handle_page_call(event, context):
         return handle_watch_expired(event)
     if http.get("method") != "POST":
         return respond(405, "POST only")
-    if path not in ("/milestone", "/page-view", "/watch-view"):
+    if path not in ("/milestone", "/page-view", "/watch-view", "/watch-link"):
         return respond(404, "Not found")
 
     try:
         cfg = settings()
     except Exception as error:
-        notify_failure(f"Could not load settings from Parameter Store: {error}")
+        settings_failure(error)
         return respond(503, "Service temporarily unavailable")
 
     # Browsers always send Origin on a cross-site POST. Refuse other websites.
@@ -298,6 +348,8 @@ def handle_page_call(event, context):
         return record_page_view(request, cfg)
     if path == "/watch-view":
         return record_watch_view(request, cfg)
+    if path == "/watch-link":
+        return give_watch_link(request, cfg)
     return record_milestone(request, cfg, context)
 
 
@@ -345,7 +397,7 @@ def handle_buy(event, context):
     try:
         cfg = settings()
     except Exception as error:
-        notify_failure(f"Could not load settings from Parameter Store: {error}")
+        settings_failure(error)
         return respond(503, "Service temporarily unavailable")
 
     token = (event.get("queryStringParameters") or {}).get("indiv_token") or ""
@@ -393,7 +445,7 @@ def handle_watch_expired(event):
     try:
         cfg = settings()
     except Exception as error:
-        notify_failure(f"Could not load settings from Parameter Store: {error}")
+        settings_failure(error)
         return respond(503, "Service temporarily unavailable")
 
     token = (event.get("queryStringParameters") or {}).get("indiv_token") or ""
@@ -610,6 +662,113 @@ def record_watch_view(request, cfg):
                        f"to {EVENTS_TABLE}: {error}")
     logger.info("Recorded watch_page_view for subscriber %s", subscriber_id)
     return respond(200, "OK")
+
+
+def give_watch_link(request, cfg):
+    """The thank-you page's button: the new registrant's personal watch link, once their watch timer has started."""
+    email = request.get("email")
+    if not isinstance(email, str) or not usable_email(email.strip()):
+        return respond(400, "Bad email")
+    email = email.strip()
+
+    subscriber_id = find_subscriber_id(email, cfg["kit_api_key"])
+    if subscriber_id is None:
+        return not_ready()
+
+    registration = recent_registration(subscriber_id)
+    if registration is None or "new_run" not in registration:
+        return not_ready()
+
+    body, problem = quick_kit_get(f"subscribers/{subscriber_id}", cfg["kit_api_key"])
+    if body is None:
+        logger.warning("Watch link: could not read subscriber %s from Kit (%s)", subscriber_id, problem)
+        return not_ready()
+    try:
+        subscriber = json.loads(body)["subscriber"]
+        kit_email = subscriber["email_address"]
+        fields = subscriber.get("fields") or {}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        logger.warning("Watch link: unexpected Kit reply for subscriber %s", subscriber_id)
+        return not_ready()
+
+    if registration["new_run"] and not timer_started_for(registration["event_at"], fields.get(cfg["expires_field"])):
+        return not_ready()
+
+    token = fields.get("indiv_token")
+    if not isinstance(token, str) or read_token(token, cfg["token_secret"]) != subscriber_id or not usable_email(kit_email):
+        # Ready apart from this, so it won't fix itself: tell admin
+        notify_failure(f"Watch link: subscriber {subscriber_id} registered but has no usable indiv_token or email "
+                       f"in Kit, so the thank-you page couldn't give them a watch link")
+        return not_ready()
+
+    try:
+        log_event(subscriber_id, "watch_link_given", source="thank_you_page")
+    except Exception as error:
+        # Only the log is missing: never stop someone watching for this
+        notify_failure(f"Could not write watch_link_given event for subscriber {subscriber_id} "
+                       f"to {EVENTS_TABLE}: {error}")
+    logger.info("Gave subscriber %s their watch link on the thank-you page", subscriber_id)
+    return respond(200, "OK", ready=True, link=cart_link(cfg["watch_link"], kit_email, token))
+
+
+def not_ready():
+    return respond(200, "Not ready", ready=False)
+
+
+def find_subscriber_id(email, api_key):
+    """The active Kit subscriber with this email, or None (not found, or Kit couldn't say)."""
+    key = email.lower()
+    if key in _subscriber_ids:
+        return _subscriber_ids[key]
+    body, problem = quick_kit_get(f"subscribers?{urlencode({'email_address': email})}", api_key)
+    if body is None:
+        logger.warning("Watch link: Kit subscriber search failed (%s)", problem)
+        return None
+    try:
+        matches = [str(s["id"]) for s in json.loads(body)["subscribers"]
+                   if str(s.get("email_address", "")).lower() == key]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        logger.warning("Watch link: unexpected reply to the Kit subscriber search")
+        return None
+    if len(matches) != 1 or not matches[0].isdigit():
+        return None
+    if len(_subscriber_ids) >= MAX_CACHED_SUBSCRIBERS:
+        _subscriber_ids.clear()
+    _subscriber_ids[key] = matches[0]
+    return matches[0]
+
+
+def recent_registration(subscriber_id):
+    """The newest 'registered' row from the last WATCH_LINK_MINUTES minutes, as a dict, or None."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=WATCH_LINK_MINUTES)).strftime(EVENT_AT_FORMAT)
+    query = {
+        "KeyConditionExpression": Key("subscriber_id").eq(subscriber_id) & Key("event_at").gte(cutoff),
+        "FilterExpression": Attr("event").eq("registered"),
+        "ProjectionExpression": "event_at, new_run",
+        "ScanIndexForward": False,  # newest first
+    }
+    try:
+        while True:
+            page = events_table().query(**query)
+            if page.get("Items"):
+                return page["Items"][0]
+            if "LastEvaluatedKey" not in page:
+                return None
+            query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+    except Exception as error:
+        logger.warning("Watch link: could not read the event log for subscriber %s: %s", subscriber_id, error)
+        return None
+
+
+def timer_started_for(registration_event_at, deadline):
+    """True if the deadline in Kit belongs to the run this registration started (not an earlier one)."""
+    try:
+        registered = datetime.strptime(registration_event_at[:19], EVENT_AT_FORMAT)
+        # UK time read as UTC: the same or an hour later than the real moment, so never too early
+        written = datetime.strptime(str(deadline).strip(), DEADLINE_FORMAT)
+    except (TypeError, ValueError):
+        return False
+    return written >= registered + timedelta(hours=NEW_RUN_MIN_HOURS)
 
 
 def utm_values(request):
@@ -919,6 +1078,8 @@ def settings():
             "expired_url": own + "expired-url",
             "watch_expired_error_url": own + "watch-expired-error-url",
             "bad_link_url": own + "bad-link-url",
+            "watch_link": own + "watch-link",
+            "expires_field": own + "expires-field",
         }
         # GetParameters takes at most SSM_BATCH names per call
         wanted = list(names.values())
@@ -940,12 +1101,19 @@ def settings():
             raise RuntimeError(f"{names['allowed_missing_marks']} must be a whole number (0 or more), "
                                f"got {loaded['allowed_missing_marks']!r}")
         for key in ("allowed_origin", "checkout_url", "cart_trigger_endpoint", "buy_fallback_url",
-                    "cart_watch_link", "expired_url", "watch_expired_error_url", "bad_link_url"):
+                    "cart_watch_link", "expired_url", "watch_expired_error_url", "bad_link_url", "watch_link"):
             if not loaded[key].startswith("https://"):
                 raise RuntimeError(f"{names[key]} must start with https://, got {loaded[key]!r}")
-        if loaded["cart_watch_link"].count("{email}") != 1 or "#" in loaded["cart_watch_link"]:
-            raise RuntimeError(f"{names['cart_watch_link']} must contain {{email}} exactly once (where the "
-                               f"email goes) and no #, got {loaded['cart_watch_link']!r}")
+        for key in ("cart_watch_link", "watch_link"):
+            if loaded[key].count("{email}") != 1 or "#" in loaded[key]:
+                raise RuntimeError(f"{names[key]} must contain {{email}} exactly once (where the "
+                                   f"email goes) and no #, got {loaded[key]!r}")
+        if loaded["watch_link"] == loaded["cart_watch_link"]:
+            raise RuntimeError(f"{names['watch_link']} must be the WATCH timer's page link, "
+                               f"not the cart timer's ({names['cart_watch_link']})")
+        if not all(c.isalnum() or c == "_" for c in loaded["expires_field"]):
+            raise RuntimeError(f"{names['expires_field']} must be a Kit custom field key (letters, digits "
+                               f"and _), got {loaded['expires_field']!r}")
         if "{email}" in loaded["cart_trigger_endpoint"]:
             raise RuntimeError(f"{names['cart_trigger_endpoint']} is the trigger address WITHOUT the email "
                                f"(it's sent in the body), got {loaded['cart_trigger_endpoint']!r}")
@@ -979,6 +1147,21 @@ def events_table():
     if "table" not in _clients:
         _clients["table"] = boto3.resource("dynamodb").Table(EVENTS_TABLE)
     return _clients["table"]
+
+
+def settings_failure(error):
+    """Settings couldn't be loaded. Every page call fails the same way until they're fixed,
+    so email admin at most once every SETTINGS_ALERT_EVERY_SECONDS (per running copy of the function)."""
+    global _last_settings_alert
+    message = f"Could not load settings from Parameter Store: {error}"
+    now = time.monotonic()
+    if _last_settings_alert is not None and now - _last_settings_alert < SETTINGS_ALERT_EVERY_SECONDS:
+        logger.error(message)
+        return
+    _last_settings_alert = now
+    notify_failure(message + f"\n\n(Until it's fixed, every call to this function fails. You'll get this email "
+                             f"at most once every {SETTINGS_ALERT_EVERY_SECONDS // 60} minutes from each running "
+                             f"copy of the function.)")
 
 
 def notify_failure(message):

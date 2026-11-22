@@ -17,10 +17,12 @@ import json
 import os
 import re
 import unittest
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import parse_qs, quote, urlsplit
 
+from boto3.dynamodb.conditions import ConditionExpressionBuilder
 from botocore.exceptions import ClientError
 
 import kit_token
@@ -47,6 +49,8 @@ TEST_SETTINGS = {
     "watch_expired_error_url": os.environ.get("TEST_WATCH_EXPIRED_ERROR_URL",
                                               "https://www.example.com/replay-try-again"),
     "bad_link_url": os.environ.get("TEST_BAD_LINK_URL", "https://www.example.com/register"),
+    "watch_link": os.environ.get("TEST_WATCH_LINK", "https://timer.example.com/p/abc789/{email}"),
+    "expires_field": os.environ.get("TEST_EXPIRES_FIELD", "test_webinar_expires"),
 }
 SUB = os.environ.get("TEST_SUBSCRIBER_ID", "1234567890")
 
@@ -105,6 +109,8 @@ class PageFakes:
         self.settings, self.lambda_client, self.table, self.notify = [p.start() for p in patchers]
         for p in patchers:
             self.addCleanup(p.stop)
+        fn._last_settings_alert = None
+        self.addCleanup(setattr, fn, "_last_settings_alert", None)
 
     def call(self, body, **kwargs):
         return fn.lambda_handler(page_call(body, **kwargs), CONTEXT)
@@ -211,6 +217,28 @@ class PageTests(PageFakes, unittest.TestCase):
     def test_settings_failure(self):
         self.settings.side_effect = Exception("no ssm")
         self.assertEqual(self.call({"token": TOKEN, "milestone": "started"})["statusCode"], 503)
+        self.notify.assert_called_once()
+        self.assertIn("no ssm", self.notify.call_args.args[0])
+
+    def test_settings_failure_emails_at_most_every_10_minutes(self):
+        # A thank-you page asks 45 times in 3 minutes, and the other pages keep calling too
+        self.settings.side_effect = Exception("no ssm")
+        calls = [lambda: self.call({"token": TOKEN, "milestone": "started"}),
+                 lambda: self.call({"email": EMAIL}, path="/watch-link"),
+                 lambda: self.call({"token": TOKEN}, path="/watch-view"),
+                 lambda: fn.lambda_handler(buy_call({"indiv_token": TOKEN}), CONTEXT),
+                 lambda: fn.lambda_handler(watch_expired_call({"indiv_token": TOKEN}), CONTEXT)]
+        clock = [1000.0]
+        with mock.patch.object(fn.time, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertLogs(fn.logger, level="ERROR") as logs:
+                for i in range(50):
+                    self.assertEqual(calls[i % len(calls)]()["statusCode"], 503)
+                    clock[0] += 4
+                self.assertEqual(self.notify.call_count, 1)
+                clock[0] = 1000.0 + fn.SETTINGS_ALERT_EVERY_SECONDS + 1
+                self.call({"email": EMAIL}, path="/watch-link")
+        self.assertEqual(self.notify.call_count, 2)
+        self.assertEqual(sum("Could not load settings" in line for line in logs.output), 49)  # the rest still logged
 
     def test_no_cors_headers_added_by_function(self):
         result = self.call({"token": TOKEN, "milestone": "started"})
@@ -580,6 +608,19 @@ class EventLogTests(unittest.TestCase):
         rows = fn.events_table().query(KeyConditionExpression=fn.Key("subscriber_id").eq(SUB))["Items"]
         self.assertEqual([r["event"] for r in rows], ["registered", "sales_page_visit"])
         self.assertEqual(fn.latest_run_start(SUB), "2026-01-01T10:00:00.000Z#a")  # visits don't disturb runs
+
+    def test_recent_registration_only_from_the_last_minutes(self):
+        old = event_at(fn.WATCH_LINK_MINUTES + 1)
+        recent = event_at(2)
+        self.put(SUB, old, "registered", True)
+        self.assertIsNone(fn.recent_registration(SUB))
+        self.put(SUB, recent, "registered")               # new_run not decided yet
+        self.put(SUB, event_at(1), "watch_page_view")     # later, but not a registration
+        self.put("999", event_at(0), "registered", True)  # someone else
+        self.assertEqual(fn.recent_registration(SUB), {"event_at": recent})
+        fn.events_table().update_item(Key={"subscriber_id": SUB, "event_at": recent},
+                                      UpdateExpression="SET new_run = :n", ExpressionAttributeValues={":n": False})
+        self.assertEqual(fn.recent_registration(SUB), {"event_at": recent, "new_run": False})
 
     def test_finds_start_of_latest_run_among_other_events(self):
         self.put(SUB, "2026-01-01T10:00:00.000Z#a", "registered", True)
@@ -1119,6 +1160,207 @@ class WatchExpiredTests(PageFakes, unittest.TestCase):
         self.kit.assert_not_called()
 
 
+def watch_link_call(body, origin=ORIGIN):
+    return page_call(body, path="/watch-link", origin=origin)
+
+
+def event_at(minutes_ago):
+    t = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+    return t.strftime("%Y-%m-%dT%H:%M:%S.") + "123Z#abcdef"
+
+
+def deadline_after(registered_event_at, hours):
+    t = datetime.strptime(registered_event_at[:19], "%Y-%m-%dT%H:%M:%S") + timedelta(hours=hours)
+    return t.strftime("%Y-%m-%d %H:%M")
+
+
+def search_reply(email=EMAIL, ids=(SUB,), status=200):
+    return status, json.dumps({"subscribers": [{"id": int(i), "email_address": email, "state": "active"} for i in ids],
+                               "pagination": {"has_next_page": False}})
+
+
+def subscriber_reply(deadline=None, token=TOKEN, email=EMAIL, status=200):
+    fields = {"indiv_token": token, EXPIRES_FIELD: deadline}
+    return status, json.dumps({"subscriber": {"id": int(SUB), "email_address": email, "fields": fields}})
+
+
+EXPIRES_FIELD = TEST_SETTINGS["expires_field"]
+
+
+class WatchLinkTests(PageFakes, unittest.TestCase):
+    """POST /watch-link: the thank-you page's "Start watching now" button."""
+
+    def setUp(self):
+        super().setUp()
+        fn._subscriber_ids.clear()
+        self.addCleanup(fn._subscriber_ids.clear)
+        patcher = mock.patch.object(fn, "kit_request")
+        self.kit = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.registration = {"event_at": event_at(1), "new_run": True}
+        self.table.return_value.query.side_effect = self.fake_query
+
+    def fake_query(self, **query):
+        self.last_query = query
+        return {"Items": [self.registration] if self.registration else []}
+
+    def ask(self, email=EMAIL, **kwargs):
+        result = fn.lambda_handler(watch_link_call({"email": email}, **kwargs), CONTEXT)
+        return result, json.loads(result["body"])
+
+    def started(self):
+        return subscriber_reply(deadline_after(self.registration["event_at"], 96))
+
+    def expected_link(self):
+        return (TEST_SETTINGS["watch_link"].replace("{email}", quote(EMAIL, safe="@+"))
+                + "?indiv_token=" + quote(TOKEN, safe=""))
+
+    def assertNotReady(self, result, body):
+        self.assertEqual(result["statusCode"], 200)
+        self.assertEqual(body, {"response": "Not ready", "ready": False})
+        self.assertEqual([r for r in self.logged() if r["event"] == "watch_link_given"], [])
+
+    def test_ready_gives_the_watch_link_and_logs_it(self):
+        self.kit.side_effect = [search_reply(), self.started()]
+        result, body = self.ask()
+        self.assertEqual(result["statusCode"], 200)
+        self.assertEqual(body["ready"], True)
+        self.assertEqual(body["link"], self.expected_link())
+        [row] = self.logged()
+        self.assertEqual((row["subscriber_id"], row["event"], row["source"]), (SUB, "watch_link_given", "thank_you_page"))
+        self.assertNotIn(EMAIL, json.dumps(row))
+        self.notify.assert_not_called()
+        self.assertEqual(self.kit.call_args_list[0].args[:2],
+                         ("GET", "subscribers?" + fn.urlencode({"email_address": EMAIL})))
+        self.assertEqual(self.kit.call_args_list[1].args[:2], ("GET", f"subscribers/{SUB}"))
+
+    def test_uses_the_email_kit_has(self):
+        self.kit.side_effect = [search_reply(email=EMAIL.upper()), self.started()]
+        _, body = self.ask(email="  " + EMAIL.upper() + " ")
+        self.assertEqual(body["link"], self.expected_link())
+
+    def test_only_recent_registrations_are_looked_for(self):
+        self.kit.side_effect = [search_reply(), self.started()]
+        self.ask()
+        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=fn.WATCH_LINK_MINUTES)).strftime("%Y-%m-%dT%H:%M")
+        built = ConditionExpressionBuilder().build_expression(self.last_query["KeyConditionExpression"], is_key_condition=True)
+        self.assertIn(SUB, built.attribute_value_placeholders.values())
+        self.assertTrue(any(str(v).startswith(cutoff) for v in built.attribute_value_placeholders.values()),
+                        built.attribute_value_placeholders)
+        self.assertIn(">=", built.condition_expression)
+        self.assertFalse(self.last_query["ScanIndexForward"])
+
+    def test_unknown_email_looks_the_same_as_not_ready(self):
+        self.kit.side_effect = [search_reply(ids=())]
+        self.assertNotReady(*self.ask())
+        self.table.return_value.query.assert_not_called()
+
+    def test_no_recent_registration(self):
+        self.registration = None
+        self.kit.side_effect = [search_reply()]
+        self.assertNotReady(*self.ask())
+        self.assertEqual(self.kit.call_count, 1)  # no need to read the subscriber
+
+    def test_run_not_decided_yet(self):
+        del self.registration["new_run"]
+        self.kit.side_effect = [search_reply()]
+        self.assertNotReady(*self.ask())
+        self.assertEqual(self.kit.call_count, 1)
+
+    def test_timer_not_started_yet(self):
+        for deadline in (None, "", "not a date"):
+            self.kit.side_effect = [subscriber_reply(deadline)]
+            fn._subscriber_ids[EMAIL] = SUB
+            self.assertNotReady(*self.ask())
+
+    def test_deadline_from_an_earlier_run_is_not_ready(self):
+        # The last run ended just before this registration (in the UK, up to an hour "later" when read as UTC)
+        for hours in (0, 1, 2, -5, 94):
+            self.kit.side_effect = [search_reply(), subscriber_reply(deadline_after(self.registration["event_at"], hours))]
+            fn._subscriber_ids.clear()
+            self.assertNotReady(*self.ask())
+
+    def test_this_runs_deadline_is_ready_in_winter_and_summer_time(self):
+        # 96 hours after registering, written in UK time: the same as UTC in winter, an hour later in summer
+        for hours in (96, 97, 95.5):
+            self.kit.side_effect = [search_reply(), subscriber_reply(deadline_after(self.registration["event_at"], hours))]
+            fn._subscriber_ids.clear()
+            self.assertEqual(self.ask()[1]["ready"], True, hours)
+
+    def test_re_registering_during_a_run_is_ready_straight_away(self):
+        # Their timer is already running, so its deadline is earlier than 95 hours after this registration
+        self.registration["new_run"] = False
+        self.kit.side_effect = [search_reply(), subscriber_reply(deadline_after(self.registration["event_at"], 30))]
+        self.assertEqual(self.ask()[1]["ready"], True)
+
+    def test_remembers_the_subscriber_between_asks(self):
+        self.kit.side_effect = [search_reply(), subscriber_reply(None), self.started()]
+        self.assertNotReady(*self.ask())
+        self.assertEqual(self.ask()[1]["ready"], True)
+        searches = [c for c in self.kit.call_args_list if c.args[1].startswith("subscribers?")]
+        self.assertEqual(len(searches), 1)
+
+    def test_unknown_emails_are_not_remembered(self):
+        self.kit.side_effect = [search_reply(ids=()), search_reply(), self.started()]
+        self.ask()
+        self.assertEqual(self.ask()[1]["ready"], True)
+
+    def test_two_subscribers_with_the_email_is_not_ready(self):
+        self.kit.side_effect = [search_reply(ids=(SUB, "1234567891"))]
+        self.assertNotReady(*self.ask())
+
+    def test_kit_trouble_is_not_ready_and_no_email(self):
+        for replies in ([(503, "busy"), (503, "busy")], [(401, "no")], [search_reply(), (500, "x"), (500, "x")],
+                        [search_reply(), (200, "not json")]):
+            fn._subscriber_ids.clear()
+            self.kit.side_effect = replies
+            self.assertNotReady(*self.ask())
+        self.notify.assert_not_called()
+
+    def test_event_log_trouble_is_not_ready(self):
+        self.table.return_value.query.side_effect = RuntimeError("DynamoDB down")
+        self.kit.side_effect = [search_reply()]
+        self.assertNotReady(*self.ask())
+
+    def test_bad_token_in_kit_tells_admin(self):
+        other = kit_token.make_token(SUB, OTHER_KEY)
+        for token in (None, "", other, kit_token.make_token("1234567891", KEY)):
+            fn._subscriber_ids[EMAIL] = SUB
+            self.kit.side_effect = [subscriber_reply(deadline_after(self.registration["event_at"], 96), token=token)]
+            self.assertNotReady(*self.ask())
+        self.assertEqual(self.notify.call_count, 4)
+        self.assertNotIn(EMAIL, str(self.notify.call_args_list))
+
+    def test_log_failure_still_gives_the_link(self):
+        self.table.return_value.put_item.side_effect = RuntimeError("DynamoDB down")
+        self.kit.side_effect = [search_reply(), self.started()]
+        self.assertEqual(self.ask()[1]["ready"], True)
+        self.notify.assert_called_once()
+
+    def test_bad_requests(self):
+        for body in ({}, {"email": ""}, {"email": "not-an-email"}, {"email": 123}, {"email": "a b@example.com"},
+                     {"email": "x" * 300 + "@example.com"}):
+            result = fn.lambda_handler(watch_link_call(body), CONTEXT)
+            self.assertEqual(result["statusCode"], 400, body)
+        self.kit.assert_not_called()
+
+    def test_other_websites_refused(self):
+        for origin in near_miss_origins(ORIGIN):
+            result, _ = self.ask(origin=origin)
+            self.assertEqual(result["statusCode"], 403, origin)
+        self.kit.assert_not_called()
+
+    def test_post_only(self):
+        result = fn.lambda_handler(page_call({"email": EMAIL}, path="/watch-link", method="GET"), CONTEXT)
+        self.assertEqual(result["statusCode"], 405)
+
+    def test_email_never_logged(self):
+        self.kit.side_effect = [search_reply(), self.started()]
+        with self.assertLogs(fn.logger, level="INFO") as logs:
+            self.ask()
+        self.assertNotIn(EMAIL, "\n".join(logs.output))
+
+
 class SettingsTests(unittest.TestCase):
     PREFIX = "/zki/"
     OWN = PREFIX + "evergreen-watch/"
@@ -1145,6 +1387,8 @@ class SettingsTests(unittest.TestCase):
             self.OWN + "expired-url": " " + TEST_SETTINGS["expired_url"],
             self.OWN + "watch-expired-error-url": TEST_SETTINGS["watch_expired_error_url"],
             self.OWN + "bad-link-url": TEST_SETTINGS["bad_link_url"] + "\n",
+            self.OWN + "watch-link": TEST_SETTINGS["watch_link"] + " ",
+            self.OWN + "expires-field": TEST_SETTINGS["expires_field"],
         }
 
     def load(self, overrides=None):
@@ -1170,7 +1414,7 @@ class SettingsTests(unittest.TestCase):
     def test_loads_once_and_strips(self):
         cfg, ssm = self.load()
         self.assertEqual(cfg, SECRETS)
-        # 17 settings: two calls the first time, none the second (loaded once per container)
+        # 19 settings: two calls the first time, none the second (loaded once per container)
         self.assertEqual(ssm.return_value.get_parameters.call_count, 2)
 
     def test_each_setting_required(self):
@@ -1203,7 +1447,13 @@ class SettingsTests(unittest.TestCase):
                           (self.OWN + "cart-watch-link", "https://timer.example.com/p/{email}#x"),
                           (self.OWN + "expired-url", "www.example.com/expired"),
                           (self.OWN + "watch-expired-error-url", "http://www.example.com/replay-try-again"),
-                          (self.OWN + "watch-expired-error-url", "https://www.example.com/x#y")]:
+                          (self.OWN + "watch-expired-error-url", "https://www.example.com/x#y"),
+                          (self.OWN + "watch-link", "https://timer.example.com/p/abc789"),
+                          (self.OWN + "watch-link", "http://timer.example.com/p/{email}"),
+                          (self.OWN + "watch-link", "https://timer.example.com/p/{email}#x"),
+                          (self.OWN + "watch-link", TEST_SETTINGS["cart_watch_link"]),
+                          (self.OWN + "expires-field", "1150726 field"),
+                          (self.OWN + "expires-field", "webinar-expires")]:
             with self.assertRaises(RuntimeError, msg=f"{name} = {bad}"):
                 self.load({name: bad})
 
@@ -1230,7 +1480,7 @@ class PageBlockTests(unittest.TestCase):
     def blocks(self):
         names = sorted(n for n in os.listdir(self.FOLDER) if n.endswith(".js"))
         self.assertEqual(names, ["buy-try-again-page.js", "registration-page.js", "replay-try-again-page.js",
-                                 "sales-page.js"])
+                                 "sales-page.js", "thank-you-page.js"])
         for name in names:
             with open(os.path.join(self.FOLDER, name), encoding="utf-8") as f:
                 yield name, f.read()
