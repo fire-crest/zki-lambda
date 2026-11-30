@@ -354,6 +354,92 @@ class PageViewTests(PageFakes, unittest.TestCase):
         self.assertEqual(self.call({"page": "registration"})["statusCode"], 503)
 
 
+class SalesClickTests(PageFakes, unittest.TestCase):
+    """POST /sales-click from the sales page's buy buttons."""
+
+    def call(self, body, path="/sales-click", **kwargs):
+        return fn.lambda_handler(page_call(body, path=path, **kwargs), CONTEXT)
+
+    def test_good_token_logs_cta_click_with_offer_and_tags_in_background(self):
+        for offer in ("full", "6pay"):
+            self.assertEqual(self.call({"token": TOKEN, "offer": offer})["statusCode"], 200, offer)
+        rows = self.logged()
+        self.assertEqual([(r["subscriber_id"], r["event"], r["source"], r["offer"]) for r in rows],
+                         [(SUB, "cta_click", "sales_page", "full"), (SUB, "cta_click", "sales_page", "6pay")])
+        self.assertFalse(any("token_status" in r for r in rows))
+        jobs = self.jobs()
+        self.assertEqual([(j["subscriber_id"], j["milestone"]) for j in jobs], [(SUB, "cta_click")] * 2)
+        self.assertEqual([j["event_at"] for j in jobs], [r["event_at"] for r in rows])
+
+    def test_background_job_tags_clicked_only(self):
+        self.assertEqual(fn.milestone_actions("cta_click", SECRETS),
+                         {"tags": [CLICKED_TAG], "increment": None, "qualify": False})
+
+    def test_missing_token_logged_anonymously_without_kit(self):
+        for body in [{"offer": "full"}, {"offer": "full", "token": ""}, {"offer": "6pay", "token": None}]:
+            self.assertEqual(self.call(body)["statusCode"], 200, body)
+        rows = self.logged()
+        self.assertEqual({(r["subscriber_id"], r["event"], r["source"], r["token_status"]) for r in rows},
+                         {("sales_page", "cta_click", "sales_page", "missing")})
+        self.assertEqual([r["offer"] for r in rows], ["full", "full", "6pay"])
+        self.assertEqual(self.jobs(), [])
+
+    def test_bad_token_logged_anonymously_without_kit(self):
+        tampered = TOKEN[:-1] + ("A" if TOKEN[-1] != "A" else "B")
+        for token in ["abc", tampered, kit_token.make_token(SUB, OTHER_KEY), SUB, 12345, ["x"]]:
+            self.assertEqual(self.call({"token": token, "offer": "full"})["statusCode"], 200, token)
+        rows = self.logged()
+        self.assertEqual({(r["subscriber_id"], r["token_status"]) for r in rows}, {("sales_page", "invalid")})
+        self.assertEqual(len(rows), 6)
+        self.assertEqual(self.jobs(), [])
+
+    def test_unknown_offer_refused_and_not_logged(self):
+        for offer in [None, "", "FULL", "12pay", "sms-member", 1, ["full"], {"offer": "full"}]:
+            self.assertEqual(self.call({"token": TOKEN, "offer": offer})["statusCode"], 400, offer)
+        self.assertEqual(self.call({"token": TOKEN})["statusCode"], 400)
+        self.assertEqual(self.logged(), [])
+        self.assertEqual(self.jobs(), [])
+
+    def test_page_cant_choose_subscriber_tags_or_fields(self):
+        body = {"token": TOKEN, "offer": "full", "subscriber_id": "999", "event": "registered",
+                "source": "watch_page", "tag_id": "5", "milestone": "reached_pitch", "qualified": True}
+        self.assertEqual(self.call(body)["statusCode"], 200)
+        [row] = self.logged()
+        self.assertEqual((row["subscriber_id"], row["event"], row["source"]), (SUB, "cta_click", "sales_page"))
+        self.assertNotIn("qualified", row)
+        self.assertNotIn("tag_id", row)
+        [job] = self.jobs()
+        self.assertEqual(job["milestone"], "cta_click")
+
+    def test_other_websites_refused(self):
+        for origin in near_miss_origins(ORIGIN):
+            self.assertEqual(self.call({"token": TOKEN, "offer": "full"}, origin=origin)["statusCode"], 403, origin)
+        self.assertEqual(self.logged(), [])
+
+    def test_post_only(self):
+        self.assertEqual(self.call({"token": TOKEN, "offer": "full"}, method="GET")["statusCode"], 405)
+        self.assertEqual(self.logged(), [])
+
+    def test_log_failure_emails_admin_and_skips_kit(self):
+        self.table.return_value.put_item.side_effect = Exception("boom")
+        self.assertEqual(self.call({"token": TOKEN, "offer": "6pay"})["statusCode"], 503)
+        self.notify.assert_called_once()
+        self.assertEqual(self.jobs(), [])
+
+    def test_kit_job_failure_reports_503_but_click_is_logged(self):
+        self.lambda_client.return_value.invoke.side_effect = Exception("boom")
+        self.assertEqual(self.call({"token": TOKEN, "offer": "full"})["statusCode"], 503)
+        self.assertEqual(len(self.logged()), 1)
+
+    def test_milestone_path_unchanged(self):
+        # The watch pages' paths don't accept an offer or a sales_page source
+        self.assertEqual(fn.lambda_handler(page_call({"token": TOKEN, "milestone": "cta_click", "offer": "full"}),
+                                           CONTEXT)["statusCode"], 200)
+        [row] = self.logged()
+        self.assertEqual(row["source"], "watch_page")
+        self.assertNotIn("offer", row)
+
+
 class FakeKit:
     """Pretends to be Kit: records calls and keeps one subscriber's fields."""
 

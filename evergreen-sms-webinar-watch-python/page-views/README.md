@@ -8,7 +8,7 @@ two make the "try again" pages' buttons work.
 | File | Goes on | What it does |
 |---|---|---|
 | `registration-page.js` | the registration page | 1. logs `registration_page_view`, with any UTMs in the address<br>2. puts the UTMs into the Kit form as hidden fields, so the registration function can copy them onto the `registered` row (`direct` for any not in the address)<br>3. when the form is sent, keeps the email address in that browser tab for the thank-you page |
-| `sales-page.js` | the sales page | logs `sales_page_visit`: under the subscriber when the address has `?indiv_token=`, anonymously when it doesn't |
+| `sales-page.js` | the sales page | logs `sales_page_visit`: under the subscriber when the address has `?indiv_token=`, anonymously when it doesn't. Also reports each buy button click (`cta_click` with the offer) to `/sales-click` |
 | `replay-try-again-page.js` | the replay "try again" page (`watch-expired-error-url`) | points every button or link whose address ends in `#watch-again` at the watch function's `/watch-expired`, with the page's `indiv_token`. Logs nothing |
 | `thank-you-page.js` | the thank-you page | greys out every button or link whose address ends in `#start-watching`, asks the watch function's `/watch-link` every few seconds for this registrant's personal watch link, and puts it on the button once their watch timer has started. Gives up after 3 minutes, or at once if the email wasn't kept, and says the link is in their inbox. Logs nothing itself |
 | `buy-try-again-page.js` | the buy "try again" page (`buy-fallback-url`) | points every button or link whose address ends in `#buy-again` at the watch function's `/buy`, with the page's `indiv_token`; with no token, at the registration page. Logs nothing |
@@ -33,6 +33,7 @@ and the block silently never runs. The tests check these files never contain one
 | Setting | In | What to put |
 |---|---|---|
 | `PAGE_VIEW_URL` | registration, sales | the watch function's Function URL followed by `page-view`, e.g. `https://abc123….lambda-url.eu-north-1.on.aws/page-view` (the watch page uses the same URL followed by `milestone`) |
+| `OFFERS` | sales | each checkout's offer code (the part after `/offers/` in the buy buttons' links) and which offer it is, `full` or `6pay`. The buy click address is worked out from `PAGE_VIEW_URL` (`…/sales-click`) |
 | `WATCH_EXPIRED_URL` | replay try again | the watch function's Function URL followed by `watch-expired` |
 | `BUY_URL` | buy try again | the watch function's Function URL followed by `buy` |
 | `NO_TOKEN_URL` | buy try again | the registration page's address |
@@ -72,6 +73,12 @@ can be matched to them and their run:
   `?indiv_token={{ subscriber.indiv_token }}`. Adding
   `&utm_source=kit&utm_medium=email&utm_campaign=cart&utm_content=cart_1`
   (cart_2, cart_3…) as well records which email brought them back.
+
+**Buy buttons:** any link whose address contains `/offers/<code>` for a code
+in `OFFERS` is reported when clicked; the link itself is left alone. Kajabi's
+page dropdown links (`/resource_redirect/offers/<code>`) and direct checkout
+links (`/offers/<code>/checkout`) both work. Links to other offers aren't
+reported. If an offer changes, update `OFFERS`.
 
 ## The replay "try again" page
 

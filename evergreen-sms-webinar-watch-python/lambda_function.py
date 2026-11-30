@@ -54,6 +54,19 @@ text; anything else is left out. Every page load is counted: there's no visitor
 ID or cookie, so the registration page conversion read from the log is a low
 estimate (the GA4 figure is the high one).
 
+The sales page's buy buttons go straight to the checkouts. Its page block reports
+each click first, without holding the visitor up:
+
+    POST /sales-click
+    {"token": "<indiv_token>", "offer": "full"}     (offer: "full" or "6pay")
+
+A good token logs cta_click under the subscriber with source "sales_page" and
+the offer, then tags <clicked-tag-id> in the background, exactly as a watch page
+click does. With no token, or one that doesn't check out, the click is logged
+under subscriber_id "sales_page" with token_status "missing" or "invalid" (no Kit
+call), so broken links still show up. Any other offer gets a 400 and nothing is
+logged. Repeat clicks are each logged; reports count people.
+
 The watch page's buy button is a plain link to the same Function URL:
 
     GET /buy?indiv_token=<indiv_token>
@@ -275,6 +288,7 @@ MAX_CACHED_SUBSCRIBERS = 1000
 SETTINGS_ALERT_EVERY_SECONDS = 600   # at most one "could not load settings" email per 10 minutes
 
 MILESTONES = ("started", "progress", "reached_pitch", "cta_click")
+SALES_OFFERS = ("full", "6pay")   # the offers the sales page's buy buttons can report
 
 # page -> (event logged, source on the row; also the subscriber_id of anonymous rows)
 PAGE_VIEWS = {
@@ -325,7 +339,7 @@ def handle_page_call(event, context):
         return handle_watch_expired(event)
     if http.get("method") != "POST":
         return respond(405, "POST only")
-    if path not in ("/milestone", "/page-view", "/watch-view", "/watch-link"):
+    if path not in ("/milestone", "/page-view", "/watch-view", "/watch-link", "/sales-click"):
         return respond(404, "Not found")
 
     try:
@@ -350,6 +364,8 @@ def handle_page_call(event, context):
         return record_watch_view(request, cfg)
     if path == "/watch-link":
         return give_watch_link(request, cfg)
+    if path == "/sales-click":
+        return record_sales_click(request, cfg, context)
     return record_milestone(request, cfg, context)
 
 
@@ -636,6 +652,41 @@ def record_page_view(request, cfg):
         return respond(503, "Service temporarily unavailable")
 
     logger.info("Recorded %s for %s", event_type, subscriber_id)
+    return respond(200, "OK")
+
+
+def record_sales_click(request, cfg, context):
+    """A buy button on the sales page was clicked. Log it like a watch page click, with the offer."""
+    offer = request.get("offer")
+    if not isinstance(offer, str) or offer not in SALES_OFFERS:
+        return respond(400, "Unknown offer")
+
+    details = {"offer": offer}
+    subscriber_id = "sales_page"  # anonymous unless a good token says who it is
+    token = request.get("token")
+    if token is None or token == "":
+        details["token_status"] = "missing"
+    else:
+        found = read_token(token, cfg["token_secret"])
+        if found is None:
+            logger.warning("Sales page buy click with an invalid token")
+            details["token_status"] = "invalid"
+        else:
+            subscriber_id = found
+
+    try:
+        event_at = log_event(subscriber_id, "cta_click", source="sales_page", details=details)
+    except Exception as error:
+        notify_failure(f"Could not write a sales page cta_click event for {subscriber_id} "
+                       f"to {EVENTS_TABLE}: {error}")
+        return respond(503, "Service temporarily unavailable")
+
+    if "token_status" not in details:
+        # The click is already logged; if this fails only the Kit tag is missing
+        if not start_kit_job(subscriber_id, "cta_click", event_at, context):
+            return respond(503, "Service temporarily unavailable")
+
+    logger.info("Recorded sales page cta_click (%s) for %s", offer, subscriber_id)
     return respond(200, "OK")
 
 

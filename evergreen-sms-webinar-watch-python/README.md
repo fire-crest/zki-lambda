@@ -31,6 +31,7 @@ and `/kittag/` replay endpoints are separate and not yet migrated; see the main 
 flowchart TD
     Page["Watch page<br/>(allowed website)"] -->|"1. POST /milestone<br/>token + milestone"| Fn
     Views["Registration and<br/>sales pages"] -->|"POST /page-view<br/>log only"| Fn
+    Views -->|"POST /sales-click<br/>buy clicks"| Fn
     Page -->|"on load:<br/>POST /watch-view"| Fn
     Thanks["Thank-you page"] -->|"every few seconds:<br/>POST /watch-link"| Fn
     Page -->|"buy button:<br/>GET /buy?indiv_token="| Fn
@@ -109,6 +110,29 @@ once per page load:
   pages; the worst case is a wrong metric, never a wrong tag (accepted 9 Nov).
 - Replies: `200` logged; `400` unknown page or bad body; `403` another website;
   `503` the log couldn't be written (admin is emailed).
+
+## Sales page buy clicks
+
+The sales page's 8 buy buttons link straight to the two checkouts. The sales
+page block reports a click before the checkout opens, without holding it up
+(`fetch` with `keepalive`), to `POST /sales-click`:
+
+```json
+{ "token": "<indiv_token>", "offer": "full" }
+```
+
+| Call | Row logged | Under `subscriber_id` | Extra attributes | Kit |
+|---|---|---|---|---|
+| good token | `cta_click`, source `sales_page` | the subscriber | `offer` | adds the clicked tag in the background, as a watch page click does |
+| no token | `cta_click`, source `sales_page` | `sales_page` | `offer`, `token_status` = `missing` | nothing |
+| bad token | `cta_click`, source `sales_page` | `sales_page` | `offer`, `token_status` = `invalid` | nothing |
+
+- `offer` must be `full` or `6pay`; anything else gets `400` and nothing is logged.
+- The block reports each offer at most once per page load; reports count people.
+- Watch page clicks (through `/buy`) are unchanged: `source` `watch_page`, no `offer`
+  (they go to the 6-pay checkout).
+- Replies: `200` logged; `400` unknown offer or bad body; `403` another website;
+  `503` the log couldn't be written or the Kit job couldn't start (admin is emailed).
 
 A blank or non-numeric watch count counts as 0. The tag IDs, field name and
 allowed website all come from Parameter Store (step 2 below), so none of them
@@ -364,7 +388,7 @@ matched to a person or a run; watch their number for broken links.
 | `watch-page/watch-page.html` | The watch page block: token check, video, tracking and buy button. Paste into a Kajabi Custom Code block |
 | `watch-page/README.md` | How the page works, its settings, and how to test it in a browser |
 | `page-views/registration-page.js` | Registration page block: page view counter, UTMs into the Kit form, email hand-off. Paste into the page's Custom Javascript |
-| `page-views/sales-page.js` | Sales page visit counter. Paste into the page's Custom Javascript |
+| `page-views/sales-page.js` | Sales page visit counter and buy click reporter. Paste into the page's Custom Javascript |
 | `page-views/replay-try-again-page.js` | For the replay "try again" page: points its button back at `/watch-expired` with the token. Paste into the page's Custom Javascript |
 | `page-views/buy-try-again-page.js` | For the buy "try again" page: points its button back at `/buy` with the token (or the registration page without one). Paste into the page's Custom Javascript |
 | `page-views/README.md` | How to add the blocks and test them |
