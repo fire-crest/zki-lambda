@@ -306,6 +306,42 @@ Hero's clock: either they reach the expired page a minute early, or the cart
 timer sends them there from the replay copy. The `cart` rows show how many
 people come back to the replay after their watch window has ended.
 
+## Email links: `GET /go`
+
+Microsoft (Hotmail/Outlook) files an email in Junk when its link points at
+Countdown Hero with the subscriber's email address in it (tested 3 Dec 2026:
+the confirmation email went to Junk with the Countdown Hero link and to the
+inbox with a link to our own website). So every Countdown Hero link in the
+evergreen emails goes through a small redirect page on our own website, `/go`,
+whose block (`page-views/go-page.js`) sends the browser straight on to this
+function with the same query string:
+
+```
+GET /go?to=watch&indiv_token=<indiv_token>&utm_source=kit&utm_medium=email&utm_campaign=evergreen&utm_content=eg-confirm
+```
+
+| `to` | Goes to | Setting |
+|---|---|---|
+| `watch` | the watch timer, watch page A (the workshop) | `watch-link` |
+| `rewatch` | the cart timer, watch page B (the replay during the cart) | `cart-watch-link` |
+| `sales` | the cart timer, the sales page | `sales-link` |
+
+The function reads the subscriber from the token, asks Kit for their email
+(twice, briefly), and redirects to that Countdown Hero link with `{email}`
+filled in, `indiv_token` added, and the four UTMs passed on (Countdown Hero
+passes the query string on to our page).
+
+| What arrives | Where the browser goes | Admin emailed? |
+|---|---|---|
+| good token, known `to` | the Countdown Hero link | no |
+| unknown or missing `to`, or a missing or invalid token | `bad-link-url` (the registration page) | yes: the email's link is wrong |
+| Kit busy or broken twice, or no usable email | `go-error-url` with the same query string | yes |
+
+**It logs nothing in the event log, and never tags.** Link scanners (Microsoft's
+especially) open links before the person does, so the visit is counted by the
+page it lands on: the watch page's `watch_page_view`, and the sales page's
+`sales_page_visit` (with the UTMs). The email is never logged or stored.
+
 ## Watched properly ("qualified")
 
 The watch page only sends a `progress` mark when the video actually plays
@@ -433,6 +469,8 @@ in **Systems Manager → Parameter Store**, each with **Tier: Standard** and
 | `/zki/evergreen-watch/bad-link-url` | Where a watch page with a missing or invalid token sends the visitor: the registration page. Must start with https |
 | `/zki/evergreen-watch/watch-link` | The **watch** Countdown Hero's **page link** for watch page A, with `{email}` typed where the email goes, e.g. `https://…/{email}`. The same link as in the confirmation email, up to and including the last `/`, then `{email}`. Must start with https, contain `{email}` exactly once, have no `#`, and not be the same as `cart-watch-link` |
 | `/zki/evergreen-watch/expires-field` | **Key** of the Kit custom field Countdown Hero writes the deadline into (letters, digits and `_` only; not the field's ID number) |
+| `/zki/evergreen-watch/sales-link` | The **cart** Countdown Hero's **page link** for the **sales page**, with `{email}` typed where the email goes, e.g. `https://…/{email}`. Used by `GET /go?to=sales`. Must start with https, contain `{email}` exactly once, have no `#`, and not be the same as `watch-link` or `cart-watch-link` |
+| `/zki/evergreen-watch/go-error-url` | The email link "try again" page, for when Kit can't answer (its block sends them back to `/go`). Must start with https and have no `#` |
 
 `buy-link` is no longer used: delete it once this version is live.
 

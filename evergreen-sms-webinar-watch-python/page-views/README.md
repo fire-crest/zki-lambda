@@ -12,6 +12,8 @@ two make the "try again" pages' buttons work.
 | `replay-try-again-page.js` | the replay "try again" page (`watch-expired-error-url`) | points every button or link whose address ends in `#watch-again` at the watch function's `/watch-expired`, with the page's `indiv_token`. Logs nothing |
 | `thank-you-page.js` | the thank-you page | greys out every button or link whose address ends in `#start-watching`, asks the watch function's `/watch-link` every few seconds for this registrant's personal watch link, and puts it on the button once their watch timer has started. Gives up after 3 minutes, or at once if the email wasn't kept, and says the link is in their inbox. Logs nothing itself |
 | `buy-try-again-page.js` | the buy "try again" page (`buy-fallback-url`) | points every button or link whose address ends in `#buy-again` at the watch function's `/buy`, with the page's `indiv_token`; with no token, at the registration page. Logs nothing |
+| `go-page.js` | the email link redirect page, `/go` | sends the browser straight on to the watch function's `GET /go` with the same query string (`to`, `indiv_token`, UTMs). Every Countdown Hero link in the evergreen emails goes through it. Does nothing in Kajabi's editor. Logs nothing |
+| `link-try-again-page.js` | the email link "try again" page (`go-error-url`) | points every button or link whose address ends in `#link-again` at the watch function's `/go`, with the page's query string. Logs nothing |
 
 The page view calls go to the watch function's `POST /page-view` and only
 write to the event log, never to Kit (see the function's
@@ -19,7 +21,7 @@ write to the event log, never to Kit (see the function's
 
 ## Where to paste them
 
-All four files are plain JavaScript, with **no script tags**. Paste the whole file
+All the files are plain JavaScript, with **no script tags**. Paste the whole file
 into the page's **settings → Custom Code → Custom Javascript**: Kajabi adds the
 script tags itself. (If you'd rather use a Custom Code *block* in the page
 content, add an opening and a closing script tag around it.) Then fill in the
@@ -37,6 +39,7 @@ and the block silently never runs. The tests check these files never contain one
 | `WATCH_EXPIRED_URL` | replay try again | the watch function's Function URL followed by `watch-expired` |
 | `BUY_URL` | buy try again | the watch function's Function URL followed by `buy` |
 | `NO_TOKEN_URL` | buy try again | the registration page's address |
+| `GO_URL` | email link redirect, email link try again | the watch function's Function URL followed by `go` |
 | `WATCH_LINK_URL` | thank-you | the watch function's Function URL followed by `watch-link` |
 | `WAITING_TEXT`, `GAVE_UP_TEXT` | thank-you | what the button says while waiting, and if the link can't be got there (it's in their email either way) |
 | `KIT_FIELDS` | registration | the **keys** of the four Kit custom fields holding the UTM source, medium, campaign and content: the key text, **not** the field's ID number, which Kit silently ignores. The same four keys, in the same order, as `/zki/evergreen-registration/utm-fields` in Parameter Store |

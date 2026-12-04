@@ -51,6 +51,8 @@ TEST_SETTINGS = {
     "bad_link_url": os.environ.get("TEST_BAD_LINK_URL", "https://www.example.com/register"),
     "watch_link": os.environ.get("TEST_WATCH_LINK", "https://timer.example.com/p/abc789/{email}"),
     "expires_field": os.environ.get("TEST_EXPIRES_FIELD", "test_webinar_expires"),
+    "sales_link": os.environ.get("TEST_SALES_LINK", "https://timer.example.com/p/ghi012/{email}"),
+    "go_error_url": os.environ.get("TEST_GO_ERROR_URL", "https://www.example.com/link-try-again"),
 }
 SUB = os.environ.get("TEST_SUBSCRIBER_ID", "1234567890")
 
@@ -1447,6 +1449,126 @@ class WatchLinkTests(PageFakes, unittest.TestCase):
         self.assertNotIn(EMAIL, "\n".join(logs.output))
 
 
+def go_call(query, method="GET"):
+    return {
+        "rawPath": "/go",
+        "rawQueryString": "&".join(f"{k}={v}" for k, v in (query or {}).items()),
+        "queryStringParameters": query,
+        "headers": {},
+        "requestContext": {"http": {"method": method, "sourceIp": "1.2.3.4"}},
+        "isBase64Encoded": False,
+    }
+
+
+UTMS = {"utm_source": "kit", "utm_medium": "email", "utm_campaign": "evergreen", "utm_content": "eg-cart-3"}
+
+
+class GoTests(PageFakes, unittest.TestCase):
+    """GET /go: email links to Countdown Hero, via our own redirect page."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(fn, "kit_request", return_value=kit_reply())
+        self.kit = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def go(self, query, **kwargs):
+        with self.assertLogs(fn.logger, level="INFO") as logs:
+            fn.logger.info("start")
+            result = fn.lambda_handler(go_call(query, **kwargs), CONTEXT)
+        self.log_lines = "\n".join(logs.output)
+        return result
+
+    def location(self, result):
+        self.assertEqual(result["statusCode"], 302)
+        self.assertEqual(result["headers"]["Cache-Control"], "no-store")
+        return result["headers"]["Location"]
+
+    def expected(self, setting, utms=UTMS):
+        link = (TEST_SETTINGS[setting].replace("{email}", quote(EMAIL, safe="@+"))
+                + "?indiv_token=" + quote(TOKEN, safe=""))
+        return link + ("&" + "&".join(f"{k}={quote(v, safe='')}" for k, v in utms.items()) if utms else "")
+
+    def test_each_destination(self):
+        for to, setting in [("watch", "watch_link"), ("rewatch", "cart_watch_link"), ("sales", "sales_link")]:
+            self.assertEqual(self.location(self.go({"to": to, "indiv_token": TOKEN, **UTMS})),
+                             self.expected(setting), to)
+        self.assertEqual(self.kit.call_args.args[:2], ("GET", f"subscribers/{SUB}"))
+        self.assertEqual(self.kit.call_args.kwargs["timeout"], fn.BUY_KIT_TIMEOUT_SECONDS)
+        self.notify.assert_not_called()
+
+    def test_logs_nothing_in_event_log_or_kit(self):
+        self.go({"to": "sales", "indiv_token": TOKEN, **UTMS})
+        self.assertEqual(self.logged(), [])
+        self.assertEqual(self.jobs(), [])
+        self.assertEqual(self.kit.call_count, 1)  # only the email lookup
+
+    def test_without_utms(self):
+        self.assertEqual(self.location(self.go({"to": "watch", "indiv_token": TOKEN})),
+                         self.expected("watch_link", utms=None))
+
+    def test_only_known_short_utms_passed_on(self):
+        location = self.location(self.go({"to": "sales", "indiv_token": TOKEN, "utm_content": "x" * 101,
+                                          "utm_source": " kit ", "utm_term": "t", "email": "a@b.c"}))
+        self.assertEqual(location, self.expected("sales_link", utms={"utm_source": "kit"}))
+
+    def test_email_never_logged(self):
+        self.go({"to": "watch", "indiv_token": TOKEN})
+        self.assertNotIn(EMAIL, self.log_lines)
+
+    def test_unknown_destination_goes_to_registration_page(self):
+        for query in [{"indiv_token": TOKEN}, {"to": "checkout", "indiv_token": TOKEN}, {"to": "", "indiv_token": TOKEN}]:
+            self.notify.reset_mock()
+            self.assertEqual(self.location(self.go(query)), TEST_SETTINGS["bad_link_url"])
+            self.notify.assert_called_once()
+        self.kit.assert_not_called()
+
+    def test_missing_and_invalid_tokens_go_to_registration_page(self):
+        bad = kit_token.make_token(SUB, OTHER_KEY)
+        for query in [None, {"to": "watch"}, {"to": "watch", "indiv_token": ""},
+                      {"to": "sales", "indiv_token": bad}, {"to": "rewatch", "indiv_token": "junk"}]:
+            self.notify.reset_mock()
+            self.assertEqual(self.location(self.go(query)), TEST_SETTINGS["bad_link_url"])
+            self.notify.assert_called_once()
+        self.kit.assert_not_called()
+        self.assertEqual(self.logged(), [])
+
+    def test_kit_busy_then_ok(self):
+        self.kit.side_effect = [(503, "busy"), kit_reply()]
+        self.assertEqual(self.location(self.go({"to": "watch", "indiv_token": TOKEN})),
+                         self.expected("watch_link", utms=None))
+        self.notify.assert_not_called()
+
+    def test_kit_failing_goes_to_try_again_page_with_same_query(self):
+        for side_effect in [[(500, "err"), (500, "err")], [fn.RetryableError("x"), fn.RetryableError("y")],
+                            [(404, "nope")], [kit_reply(email="")]]:
+            self.kit.reset_mock(side_effect=True)
+            self.notify.reset_mock()
+            self.kit.side_effect = side_effect
+            location = self.location(self.go({"to": "sales", "indiv_token": TOKEN, **UTMS}))
+            parts = urlsplit(location)
+            self.assertEqual(f"{parts.scheme}://{parts.netloc}{parts.path}", TEST_SETTINGS["go_error_url"])
+            self.assertEqual(parse_qs(parts.query), {"to": ["sales"], "indiv_token": [TOKEN],
+                                                     **{k: [v] for k, v in UTMS.items()}})
+            self.notify.assert_called_once()
+            self.assertIn(SUB, self.notify.call_args.args[0])
+            self.assertNotIn(EMAIL, self.notify.call_args.args[0])
+
+    def test_try_again_page_with_existing_query(self):
+        self.kit.return_value = (500, "err")
+        with mock.patch.dict(SECRETS, {"go_error_url": "https://www.example.com/link-try-again?x=1"}):
+            location = self.location(self.go({"to": "watch", "indiv_token": TOKEN}))
+        self.assertTrue(location.startswith("https://www.example.com/link-try-again?x=1&to=watch&indiv_token="))
+
+    def test_settings_failure(self):
+        self.settings.side_effect = Exception("no ssm")
+        self.assertEqual(self.go({"to": "watch", "indiv_token": TOKEN})["statusCode"], 503)
+
+    def test_get_only(self):
+        self.assertEqual(self.go({"to": "watch", "indiv_token": TOKEN}, method="POST")["statusCode"], 405)
+        self.kit.assert_not_called()
+
+
 class SettingsTests(unittest.TestCase):
     PREFIX = "/zki/"
     OWN = PREFIX + "evergreen-watch/"
@@ -1475,6 +1597,8 @@ class SettingsTests(unittest.TestCase):
             self.OWN + "bad-link-url": TEST_SETTINGS["bad_link_url"] + "\n",
             self.OWN + "watch-link": TEST_SETTINGS["watch_link"] + " ",
             self.OWN + "expires-field": TEST_SETTINGS["expires_field"],
+            self.OWN + "sales-link": TEST_SETTINGS["sales_link"] + "\n",
+            self.OWN + "go-error-url": " " + TEST_SETTINGS["go_error_url"],
         }
 
     def load(self, overrides=None):
@@ -1500,8 +1624,8 @@ class SettingsTests(unittest.TestCase):
     def test_loads_once_and_strips(self):
         cfg, ssm = self.load()
         self.assertEqual(cfg, SECRETS)
-        # 19 settings: two calls the first time, none the second (loaded once per container)
-        self.assertEqual(ssm.return_value.get_parameters.call_count, 2)
+        # 21 settings: three calls the first time, none the second (loaded once per container)
+        self.assertEqual(ssm.return_value.get_parameters.call_count, 3)
 
     def test_each_setting_required(self):
         for name in self.params:
@@ -1539,7 +1663,14 @@ class SettingsTests(unittest.TestCase):
                           (self.OWN + "watch-link", "https://timer.example.com/p/{email}#x"),
                           (self.OWN + "watch-link", TEST_SETTINGS["cart_watch_link"]),
                           (self.OWN + "expires-field", "1150726 field"),
-                          (self.OWN + "expires-field", "webinar-expires")]:
+                          (self.OWN + "expires-field", "webinar-expires"),
+                          (self.OWN + "sales-link", "https://timer.example.com/p/ghi012"),
+                          (self.OWN + "sales-link", "http://timer.example.com/p/{email}"),
+                          (self.OWN + "sales-link", "https://timer.example.com/p/{email}#x"),
+                          (self.OWN + "sales-link", TEST_SETTINGS["watch_link"]),
+                          (self.OWN + "sales-link", TEST_SETTINGS["cart_watch_link"]),
+                          (self.OWN + "go-error-url", "www.example.com/link-try-again"),
+                          (self.OWN + "go-error-url", "https://www.example.com/link-try-again#x")]:
             with self.assertRaises(RuntimeError, msg=f"{name} = {bad}"):
                 self.load({name: bad})
 
@@ -1565,7 +1696,8 @@ class PageBlockTests(unittest.TestCase):
 
     def blocks(self):
         names = sorted(n for n in os.listdir(self.FOLDER) if n.endswith(".js"))
-        self.assertEqual(names, ["buy-try-again-page.js", "registration-page.js", "replay-try-again-page.js",
+        self.assertEqual(names, ["buy-try-again-page.js", "go-page.js", "link-try-again-page.js",
+                                 "registration-page.js", "replay-try-again-page.js",
                                  "sales-page.js", "thank-you-page.js"])
         for name in names:
             with open(os.path.join(self.FOLDER, name), encoding="utf-8") as f:

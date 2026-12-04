@@ -161,6 +161,34 @@ watch_expired_redirect row with outcome "cart", "expired" or "error": under the
 subscriber, or under subscriber_id "watch_expired" with token_status "missing"
 or "invalid". The email is never logged or stored.
 
+Every link to Countdown Hero in the evergreen emails goes through our own
+website first, because Microsoft (Hotmail/Outlook) files an email in Junk when
+its link points at Countdown Hero with the subscriber's email address in it.
+The email links to a small redirect page on our website, e.g.
+
+    https://www.example.com/go?to=watch&indiv_token=<indiv_token>&utm_source=...
+
+and that page sends the browser on, with the same query string, to:
+
+    GET /go?to=<watch|rewatch|sales>&indiv_token=<indiv_token>&utm_...=...
+
+  1. reads the subscriber from the token
+  2. asks Kit for the subscriber's email (trying twice, briefly)
+  3. redirects to the matching Countdown Hero page link, with {email} replaced
+     and indiv_token and the UTMs (utm_source, utm_medium, utm_campaign,
+     utm_content) added. Countdown Hero passes them on to our page:
+       watch    <watch-link>        the watch timer, for watch page A
+       rewatch  <cart-watch-link>   the cart timer, for watch page B (the replay)
+       sales    <sales-link>        the cart timer, for the sales page
+
+It logs nothing in the event log. Link scanners (Microsoft's especially) open
+links before the person does, so the visit is counted by the page it lands on,
+not here. An unknown "to", or a missing or invalid token, goes to <bad-link-url>
+(the registration page: re-registering resends a good link) and emails admin. If
+Kit can't give the email, the browser goes to <go-error-url> with the same query
+string, so that page's button can send them back here to try again, and admin is
+emailed. The email is never logged or stored.
+
 A "run" is one watch-and-purchase window. It starts with a registration made
 while no window was open; evergreen-sms-webinar-registration marks that
 'registered' row new_run = true. Re-registering while a window is open doesn't
@@ -230,6 +258,10 @@ running copy of the function), not once per call:
                                 the watch page, with {email} where the email goes
     expires-field               Kit custom field key that Countdown Hero writes the
                                 deadline into ("yyyy-mm-dd HH:MM")
+    sales-link                  the cart Countdown Hero's page link for the sales page,
+                                with {email} where the email goes (for GET /go?to=sales)
+    go-error-url                where GET /go sends people if Kit can't answer: a page
+                                whose button sends them back to try again. No #
 
 Lambda environment variables (all optional except FAILURE_TOPIC_ARN):
   FAILURE_TOPIC_ARN     SNS topic for failure emails
@@ -296,6 +328,8 @@ PAGE_VIEWS = {
     "sales": ("sales_page_visit", "sales_page"),
 }
 UTM_FIELDS = ("utm_source", "utm_medium", "utm_campaign", "utm_content")
+# GET /go?to=... -> the setting holding that Countdown Hero page link
+GO_LINKS = {"watch": "watch_link", "rewatch": "cart_watch_link", "sales": "sales_link"}
 MAX_UTM_LENGTH = 100
 
 _clients = {}
@@ -331,11 +365,13 @@ def lambda_handler(event, context):
 def handle_page_call(event, context):
     http = event["requestContext"].get("http", {})
     path = event.get("rawPath", "").rstrip("/")
-    if path in ("/buy", "/watch-expired"):
+    if path in ("/buy", "/watch-expired", "/go"):
         if http.get("method") != "GET":
             return respond(405, "GET only")
         if path == "/buy":
             return handle_buy(event, context)
+        if path == "/go":
+            return handle_go(event)
         return handle_watch_expired(event)
     if http.get("method") != "POST":
         return respond(405, "POST only")
@@ -486,6 +522,49 @@ def handle_watch_expired(event):
     log_watch_expired(subscriber_id, "cart")
     logger.info("Watch window over for subscriber %s, cart open: sent back to the replay", subscriber_id)
     return redirect(cart_link(cfg["cart_watch_link"], email, token))
+
+
+def handle_go(event):
+    """An email link, via our own redirect page: swap the token for the email and go on to Countdown Hero.
+
+    A link, so there's no Origin check. Someone holding a token can only ever
+    reach that subscriber's own Countdown Hero pages. Logs nothing in the event
+    log (link scanners open these links too).
+    """
+    try:
+        cfg = settings()
+    except Exception as error:
+        settings_failure(error)
+        return respond(503, "Service temporarily unavailable")
+
+    query = event.get("queryStringParameters") or {}
+    to = query.get("to") or ""
+    token = query.get("indiv_token") or ""
+    if to not in GO_LINKS:
+        notify_failure(f"Email link (/go) with an unknown destination {to[:30]!r}, so it went to the "
+                       f"registration page. Check the email's link: to= must be watch, rewatch or sales")
+        return redirect(cfg["bad_link_url"])
+    subscriber_id = read_token(token, cfg["token_secret"]) if token else None
+    if subscriber_id is None:
+        status = "an invalid" if token else "no"
+        notify_failure(f"Email link (/go?to={to}) with {status} indiv_token, so it went to the registration "
+                       f"page. Check the email's link has ?indiv_token={{{{subscriber.indiv_token}}}}")
+        return redirect(cfg["bad_link_url"])
+
+    utms = utm_values(query)
+    email, problem = subscriber_email(subscriber_id, cfg["kit_api_key"])
+    if email is None:
+        notify_failure(f"Email link (/go?to={to}): could not get the email for subscriber {subscriber_id} "
+                       f"from Kit ({problem}), so they were sent to the try-again page")
+        error_url = cfg["go_error_url"]
+        return redirect(error_url + ("&" if "?" in error_url else "?")
+                        + urlencode({"to": to, "indiv_token": token, **utms}))
+
+    link = cart_link(cfg[GO_LINKS[to]], email, token)
+    if utms:
+        link += "&" + urlencode(utms)
+    logger.info("Email link: sent subscriber %s on to the %s link", subscriber_id, to)
+    return redirect(link)
 
 
 def watch_expired_error(subscriber_id, token, cfg, what):
@@ -1131,6 +1210,8 @@ def settings():
             "bad_link_url": own + "bad-link-url",
             "watch_link": own + "watch-link",
             "expires_field": own + "expires-field",
+            "sales_link": own + "sales-link",
+            "go_error_url": own + "go-error-url",
         }
         # GetParameters takes at most SSM_BATCH names per call
         wanted = list(names.values())
@@ -1152,23 +1233,27 @@ def settings():
             raise RuntimeError(f"{names['allowed_missing_marks']} must be a whole number (0 or more), "
                                f"got {loaded['allowed_missing_marks']!r}")
         for key in ("allowed_origin", "checkout_url", "cart_trigger_endpoint", "buy_fallback_url",
-                    "cart_watch_link", "expired_url", "watch_expired_error_url", "bad_link_url", "watch_link"):
+                    "cart_watch_link", "expired_url", "watch_expired_error_url", "bad_link_url", "watch_link",
+                    "sales_link", "go_error_url"):
             if not loaded[key].startswith("https://"):
                 raise RuntimeError(f"{names[key]} must start with https://, got {loaded[key]!r}")
-        for key in ("cart_watch_link", "watch_link"):
+        for key in ("cart_watch_link", "watch_link", "sales_link"):
             if loaded[key].count("{email}") != 1 or "#" in loaded[key]:
                 raise RuntimeError(f"{names[key]} must contain {{email}} exactly once (where the "
                                    f"email goes) and no #, got {loaded[key]!r}")
         if loaded["watch_link"] == loaded["cart_watch_link"]:
             raise RuntimeError(f"{names['watch_link']} must be the WATCH timer's page link, "
                                f"not the cart timer's ({names['cart_watch_link']})")
+        if loaded["sales_link"] in (loaded["watch_link"], loaded["cart_watch_link"]):
+            raise RuntimeError(f"{names['sales_link']} must be the cart timer's page link for the SALES page, "
+                               f"not the same as {names['watch_link']} or {names['cart_watch_link']}")
         if not all(c.isalnum() or c == "_" for c in loaded["expires_field"]):
             raise RuntimeError(f"{names['expires_field']} must be a Kit custom field key (letters, digits "
                                f"and _), got {loaded['expires_field']!r}")
         if "{email}" in loaded["cart_trigger_endpoint"]:
             raise RuntimeError(f"{names['cart_trigger_endpoint']} is the trigger address WITHOUT the email "
                                f"(it's sent in the body), got {loaded['cart_trigger_endpoint']!r}")
-        for key in ("watch_expired_error_url", "buy_fallback_url"):
+        for key in ("watch_expired_error_url", "buy_fallback_url", "go_error_url"):
             if "#" in loaded[key]:
                 raise RuntimeError(f"{names[key]} must not contain # (the token is added to it), "
                                    f"got {loaded[key]!r}")
