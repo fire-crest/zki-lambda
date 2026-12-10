@@ -31,7 +31,7 @@
   /* ======================= SETTINGS: edit this only ======================= */
 
   // Your evergreen-sms-webinar-watch Function URL, then "go"
-  var GO_URL = "https://euj4ofdmezlpahlu3wz45olh5m0ozsod.lambda-url.eu-north-1.on.aws/go";
+  var GO_URL = "https://YOUR-FUNCTION-URL.lambda-url.REGION.on.aws/go";
 
   // Where to send visits with no "to=" in the address: the registration page
   var NO_LINK_URL = "https://YOUR-SITE/thrhf-register";

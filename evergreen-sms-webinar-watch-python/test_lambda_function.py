@@ -1698,7 +1698,8 @@ class PageBlockTests(unittest.TestCase):
         names = sorted(n for n in os.listdir(self.FOLDER) if n.endswith(".js"))
         self.assertEqual(names, ["buy-try-again-page.js", "go-page.js", "link-try-again-page.js",
                                  "registration-page.js", "replay-try-again-page.js",
-                                 "sales-page.js", "thank-you-page.js"])
+                                 "sales-page.js", "thank-you-page.js",
+                                 "thank-you-progress-messages.js"])
         for name in names:
             with open(os.path.join(self.FOLDER, name), encoding="utf-8") as f:
                 yield name, f.read()
